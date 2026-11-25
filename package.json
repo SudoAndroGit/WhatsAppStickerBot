@@ -1,14 +1,14 @@
 {
   "name": "whatsapp-sticker-bot",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "node src/index.js"
   },
   "dependencies": {
-    "baron-baileys-v2": "github:7ucg/baron-baileys-v2",
     "qrcode-terminal": "0.12.0",
-    "pino": "9.6.0"
+    "pino": "9.6.0",
+    "baileys": "7.0.0-rc14"
   }
 }
