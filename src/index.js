@@ -1,6 +1,10 @@
 import * as wa from 'baileys';
 import qr from 'qrcode-terminal';
 import pino from 'pino';
+import { installSoundStickerProto } from './sticker-proto.js';
+import { sendSoundSticker } from './sound-sticker.js';
+installSoundStickerProto();
+let conversionBusy = false;
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
@@ -133,7 +137,7 @@ async function connect() {
         const text=(m?.conversation || m?.extendedTextMessage?.text || m?.videoMessage?.caption || '').trim();
         const cmd=text.toLowerCase();
         if (/^\.pair(?:\s|$)/i.test(text)) { await handlePair(sock,msg,text); continue; }
-        if(!['.ping','.help','.sa'].includes(cmd)) {
+        if(!['.ping','.help','.sa','.inspect'].includes(cmd)) {
           console.log('[RX] Mensaje privado recibido; sin comando reconocido');
           continue;
         }
@@ -141,7 +145,28 @@ async function connect() {
         const auth=await authorized(sock,msg.key);
         console.log('[AUTH]',auth.ok?'Permitido':'Rechazado','-',auth.reason);
         if(!auth.ok) continue;
-        const response=cmd==='.ping'?'Pong!':cmd==='.help'?'.ping | .sa (audio pendiente de implementar)':'Sticker sonoro pendiente de implementar en esta version.';
+        if(cmd==='.sa') {
+          const quoted=wa.normalizeMessageContent(m?.extendedTextMessage?.contextInfo?.quotedMessage);
+          const video=m?.videoMessage || quoted?.videoMessage;
+          if(!video) { await sock.sendMessage(jid,{text:'Envia un video con sonido y el texto .sa, o responde a ese video con .sa.'}); continue; }
+          if(conversionBusy) { await sock.sendMessage(jid,{text:'Hay otra conversion en curso.'}); continue; }
+          conversionBusy=true;
+          try {
+            await sendSoundSticker(sock,jid,video,logger);
+          } catch(e) {
+            await sock.sendMessage(jid,{text:e.message}).catch(()=>console.error('[SA] No se pudo avisar del error'));
+          } finally { conversionBusy=false; }
+          continue;
+        }
+        if(cmd==='.inspect') {
+          const quoted=wa.normalizeMessageContent(m?.extendedTextMessage?.contextInfo?.quotedMessage);
+          const sticker=quoted?.stickerMessage;
+          const result=sticker?'Sticker detectado. Animado: '+(sticker.isAnimated?'si':'no')+'. Audio integrado (campo 26): '+(sticker.audioMessage?'si':'no')+'.':'Responde a un sticker con .inspect. No se detecto StickerMessage en la cita.';
+          await sock.sendMessage(jid,{text:result});
+          console.log('[INSPECT] Sticker:',Boolean(sticker),'audio:',Boolean(sticker?.audioMessage));
+          continue;
+        }
+        const response=cmd==='.ping'?'Pong!':'.ping | .sa (video con sonido) | .inspect (responder a sticker recibido)';
         await sock.sendMessage(jid,{text:response});
         console.log('[TX] Respuesta enviada:',cmd);
       } catch(e) {
@@ -150,5 +175,5 @@ async function connect() {
     }
   });
 }
-console.log('[BOOT] Revision auth-mx-2; modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
+console.log('[BOOT] Revision sound-1 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
 await connect();
