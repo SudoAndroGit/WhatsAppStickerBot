@@ -39,8 +39,8 @@ export async function openStore(path='/app/auth/eternal-store.json') {
   }
   return {
     snapshot:()=>structuredClone(data),
-    add:(p)=>change(d=>{if(d.guests.includes(p))return false;if(d.guests.length>=30)throw Error('Limite de 30 invitados.');d.guests.push(p);return true;}),
-    remove:(p)=>change(d=>{const n=d.guests.length;d.guests=d.guests.filter(x=>x!==p);return n!==d.guests.length;}),
+    add:(p)=>change(d=>{if(!p||canonicalPhone(p)!==p)throw Error('Numero invalido');if(d.guests.includes(p))return false;if(d.guests.length>=30)throw Error('Limite de 30 invitados.');d.guests.push(p);return true;}),
+    remove:(p)=>change(d=>{if(!p||canonicalPhone(p)!==p)throw Error('Numero invalido');const n=d.guests.length;d.guests=d.guests.filter(x=>x!==p);return n!==d.guests.length;}),
     record:(key)=>change(d=>{if(!COUNTERS.includes(key))throw Error('Contador invalido');d.stats[key]++;})
   };
 }
