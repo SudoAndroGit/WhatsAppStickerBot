@@ -6,7 +6,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 
 const owner = (process.env.OWNER_PHONE || '').trim();
 if (!/^\d{8,15}$/.test(owner)) throw new Error('Configura OWNER_PHONE en .env');
-const ownerJid = owner + '@s.whatsapp.net';
+const ownerNumbers = new Set([owner]);
+if (/^52\d{10}$/.test(owner)) ownerNumbers.add('521' + owner.slice(2));
+if (/^521\d{10}$/.test(owner)) ownerNumbers.add('52' + owner.slice(3));
+const ownerJids = [...ownerNumbers].map(number => number + '@s.whatsapp.net');
 const normalize = wa.jidNormalizedUser;
 const logger = pino({level:'silent'});
 const makeSocket = wa.makeWASocket || wa.default?.makeWASocket || wa.default;
@@ -29,18 +32,28 @@ function privateIds(key) {
   return [...new Set([key.remoteJid,key.remoteJidAlt].filter(Boolean).map(normalize).filter(id => /^\d+@(lid|s\.whatsapp\.net)$/.test(id)))];
 }
 function startPairing() {
-  if (!pairMode || binding || pairing || pairExpires) return;
+  if (!pairMode || binding || pairing || (pairCode && Date.now() < pairExpires)) return;
   pairCode = randomBytes(12).toString('hex');
   pairExpires = Date.now() + 10 * 60 * 1000;
   console.log('[PAIR] Envia desde tu cuenta principal: .pair ' + pairCode);
   console.log('[PAIR] Codigo privado, valido 10 minutos. No compartas esta linea.');
 }
 async function handlePair(sock, msg, text) {
-  if (!pairMode || binding || pairing || !pairCode || Date.now() > pairExpires) return;
-  const match = /^\.pair ([a-f0-9]{24})$/i.exec(text);
-  if (!match || !timingSafeEqual(Buffer.from(match[1].toLowerCase()), Buffer.from(pairCode))) return;
+  console.log('[PAIR] Solicitud recibida.');
+  if (!pairMode) { console.log('[PAIR] Rechazado: modo de autorizacion desactivado.'); return; }
+  if (binding) { console.log('[PAIR] Rechazado: ya existe un propietario vinculado.'); return; }
+  if (pairing) { console.log('[PAIR] Rechazado: autorizacion en curso.'); return; }
+  if (!pairCode || Date.now() >= pairExpires) {
+    console.log('[PAIR] Rechazado: codigo ausente o vencido; se genera uno nuevo.');
+    startPairing(); return;
+  }
+  const match = /^\.pair\s+([a-f0-9]{24})$/i.exec(text);
+  if (!match) { console.log('[PAIR] Rechazado: formato incorrecto.'); return; }
+  if (!timingSafeEqual(Buffer.from(match[1].toLowerCase()), Buffer.from(pairCode))) {
+    console.log('[PAIR] Rechazado: codigo incorrecto.'); return;
+  }
   const ids = privateIds(msg.key);
-  if (!ids.length) return;
+  if (!ids.length) { console.log('[PAIR] Rechazado: identificador privado ausente.'); return; }
   pairing = true;
   pairCode = null;
   try {
@@ -59,7 +72,7 @@ async function authorized(sock, key) {
   }
   if (pairMode) return {ok:false,reason:'vinculacion pendiente'};
   const pns = ids.filter(id => id.endsWith('@s.whatsapp.net'));
-  if (pns.includes(ownerJid)) return {ok:true, reason:'numero autorizado'};
+  if (pns.some(pn => ownerJids.includes(pn))) return {ok:true, reason:'numero autorizado'};
   const lids = ids.filter(id => id.endsWith('@lid'));
   const mapping = sock.signalRepository?.lidMapping;
   if (!lids.length) return {ok:false, reason:'numero no coincide'};
@@ -67,16 +80,20 @@ async function authorized(sock, key) {
   for (const lid of lids) {
     try {
       const pn = await mapping.getPNForLID(lid);
-      if (pn && normalize(pn) === ownerJid) return {ok:true, reason:'LID resuelto a propietario'};
+      if (pn && ownerJids.includes(normalize(pn))) return {ok:true, reason:'LID resuelto a propietario'};
+      console.log('[AUTH] Mapeo inverso:',pn?'numero distinto':'sin resultado');
     } catch {
       console.log('[AUTH] Fallo al resolver LID a numero');
     }
   }
-  try {
-    const ownerLid = await mapping.getLIDForPN(ownerJid);
-    if (ownerLid && lids.includes(normalize(ownerLid))) return {ok:true, reason:'LID del propietario confirmado'};
-  } catch {
-    console.log('[AUTH] Fallo al consultar LID del propietario');
+  for (const candidate of ownerJids) {
+    try {
+      const ownerLid = await mapping.getLIDForPN(candidate);
+      if (ownerLid && lids.includes(normalize(ownerLid))) return {ok:true, reason:'LID del propietario confirmado'};
+      console.log('[AUTH] Consulta de propietario:',ownerLid?'LID distinto':'sin resultado');
+    } catch {
+      console.log('[AUTH] Fallo al consultar LID del propietario');
+    }
   }
   return {ok:false, reason:'LID no coincide o no pudo verificarse'};
 }
@@ -115,7 +132,7 @@ async function connect() {
         const m=wa.normalizeMessageContent(msg.message);
         const text=(m?.conversation || m?.extendedTextMessage?.text || m?.videoMessage?.caption || '').trim();
         const cmd=text.toLowerCase();
-        if (cmd.startsWith('.pair ')) { await handlePair(sock,msg,text); continue; }
+        if (/^\.pair(?:\s|$)/i.test(text)) { await handlePair(sock,msg,text); continue; }
         if(!['.ping','.help','.sa'].includes(cmd)) {
           console.log('[RX] Mensaje privado recibido; sin comando reconocido');
           continue;
@@ -133,5 +150,5 @@ async function connect() {
     }
   });
 }
-console.log('[BOOT] Bot iniciado; propietario configurado; modo privado.');
+console.log('[BOOT] Revision auth-mx-2; modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
 await connect();
