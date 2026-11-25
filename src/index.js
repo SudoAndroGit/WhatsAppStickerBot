@@ -136,7 +136,7 @@ function mediaOf(source) {
   if(source?.stickerMessage)return {media:source.stickerMessage,kind:'sticker',type:'sticker'};
   if(source?.audioMessage)return {media:source.audioMessage,kind:'audio',type:'audio'};
   if(doc) {
-    const type=['video','image','audio'].find(t=>mime.startsWith(t+'/'));
+    const type=mime.split(';')[0]==='application/ogg'?'audio':['video','image','audio'].find(t=>mime.startsWith(t+'/'));
     if(type)return {media:doc,kind:'document',type};
   }
   return null;
@@ -247,6 +247,7 @@ async function connect() {
           let visual=source,audioSource=null;
           if(cmd==='.audio') {
             if(source.type!=='audio'){
+              if(source.type==='sticker'&&opts.crop){await sock.sendMessage(jid,{text:'Para recortar, utiliza la imagen o video original.'});continue;}
               selections.set(auth.actor,{source,opts,expires:Date.now()+5*60*1000});
               await sock.sendMessage(jid,{text:'🌸 Imagen, video o sticker seleccionado durante 5 minutos. Envía una nota de voz o audio y respóndele con .audio. También puedes enviar un documento de audio con ese texto.'});continue;
             }
@@ -255,9 +256,9 @@ async function connect() {
               selections.delete(auth.actor);
               await sock.sendMessage(jid,{text:'Primero responde con .audio a la imagen, video o sticker que deseas utilizar.'});continue;
             }
+            if(optsArgs.length){await sock.sendMessage(jid,{text:'Indica las opciones al seleccionar la imagen, video o sticker. En el segundo paso utiliza solo .audio.'});continue;}
             visual=selected.source;audioSource=source;
-            // Options supplied in the first step apply; second step can simply be .audio.
-            Object.assign(opts,selected.opts,optsArgs.length?opts:{});
+            Object.assign(opts,selected.opts);
           } else if(source.type==='audio'||source.type==='sticker'||(sound&&source.type!=='video')){
             await sock.sendMessage(jid,{text:sound?'Envía un video con sonido, o usa .audio para combinar una imagen y un audio.':'Envía una imagen o video para crear el sticker.'});continue;
           }
