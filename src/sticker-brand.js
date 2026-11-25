@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
-const PACK_NAME='✦ Eternal Stickers ✦';
-const PUBLISHER='Creado por Eternal • StickerBot';
+const PACK_NAME='🌸 ⋆ Eternal Stickers ⋆ 🌸';
+const PUBLISHER='🌸 creador por andro x ka-chito! 🌸';
 
 function chunk(name, data) {
   const header=Buffer.alloc(8);
@@ -53,7 +53,7 @@ export function brandSticker(buffer) {
     'sticker-pack-id':'eternal.stickerbot.v1',
     'sticker-pack-name':PACK_NAME,
     'sticker-pack-publisher':PUBLISHER,
-    emojis:['✨']
+    emojis:['🌸','✨']
   }),'utf8');
   // WhatsApp's custom EXIF tag 0x5741, little-endian TIFF IFD.
   const exif=Buffer.from('49492a00080000000100415707000000000016000000','hex');
