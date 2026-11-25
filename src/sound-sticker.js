@@ -112,8 +112,9 @@ async function encodeVisual(input,output,{animated,seconds,quality}) {
   }
   throw Error('Imagen estatica supera 100 KB incluso comprimida.');
 }
-async function encodeAudio(input,output,seconds) {
-  await ffmpeg(['-threads','1','-i',input,'-t',String(seconds),'-map','0:a:0','-vn','-c:a','libopus','-ac','1','-ar','48000','-b:a','48k',output]);
+async function encodeAudio(input,output,seconds,compatible=false) {
+  const options=compatible?['-af','asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0','-b:a','32k','-vbr','off','-frame_duration','20','-application','audio','-map_metadata','-1']:['-b:a','48k'];
+  await ffmpeg(['-threads','1','-i',input,'-t',String(seconds),'-map','0:a:0','-vn','-c:a','libopus','-ac','1','-ar','48000',...options,output]);
   const meta=await probe(output);
   const track=meta.streams?.find(s=>s.codec_type==='audio');
   const duration=Number(meta.format?.duration);
@@ -121,7 +122,7 @@ async function encodeAudio(input,output,seconds) {
   await ffmpeg(['-xerror','-threads','1','-i',output,'-map','0:a:0','-f','null','-'],15000);
   const buffer=await readFile(output);
   if(buffer.toString('ascii',0,4)!=='OggS'||!buffer.includes(Buffer.from('OpusHead'))) throw Error('Contenedor Ogg/Opus invalido.');
-  console.log('[AUDIO] Validado:',duration.toFixed(2),'s;',buffer.length,'bytes; opus mono 48 kHz');
+  console.log('[AUDIO] Validado:',duration.toFixed(2),'s;',buffer.length,'bytes; opus mono 48 kHz; perfil:',compatible?'CBR32':'VBR48');
   return {buffer,duration};
 }
 function verifyMedia(media,buffer,label) {
@@ -129,7 +130,7 @@ function verifyMedia(media,buffer,label) {
   const hash=createHash('sha256').update(buffer).digest();
   if(!hash.equals(Buffer.from(media.fileSha256))||Number(media.fileLength)!==buffer.length) throw Error('Integridad de '+label+' no coincide.');
 }
-export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SECONDS,quality='equilibrada',sound=true,staticFrame=false,kind='video',isImage=false,diagnostic=false}={}) {
+export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SECONDS,quality='equilibrada',sound=true,staticFrame=false,kind='video',isImage=false,diagnostic=false,compatible=false}={}) {
   if(!Number.isInteger(seconds)||seconds<1||seconds>MAX_SECONDS||!Object.hasOwn(PROFILES,quality)) throw Error('Duracion o calidad invalida.');
   const dir=await mkdtemp(join(tmpdir(),'sticker-'));
   let phase='descarga';
@@ -141,7 +142,7 @@ export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SE
     if(!inputMeta.streams?.some(s=>s.codec_type==='video')) throw Error('El archivo no contiene imagen o video.');
     if(sound&&!inputMeta.streams.some(s=>s.codec_type==='audio')) throw Error('El video no contiene una pista de audio.');
     let audioData;
-    if(sound) {phase='audio';audioData=await encodeAudio(input,audio,seconds);}
+    if(sound) {phase='audio';audioData=await encodeAudio(input,audio,seconds,compatible);}
     phase='webp';
     let visualData=await encodeVisual(input,sticker,{animated:!staticFrame&&!isImage,seconds,quality});
     if(audioData&&!visualData.animated) {
@@ -154,6 +155,7 @@ export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SE
       visualData={buffer,animated:true,info};
       console.log('[WEBP] Animacion fija:',info.duration,'ms');
     }
+    if(audioData&&visualData.animated) console.log('[SYNC] Audio ms:',Math.round(audioData.duration*1000),'; WebP ms:',visualData.info.duration,'; diferencia ms:',Math.round(audioData.duration*1000)-visualData.info.duration);
     checkBrand(visualData.buffer);
     console.log('[EXIF] Firma Eternal incluida:',visualData.buffer.length,'bytes');
     phase='subida';
