@@ -169,10 +169,11 @@ async function connect() {
             await sock.sendMessage(jid,{text:sound?'Envia o responde a un video con sonido. .sa crea una animacion; .sas usa el primer fotograma con audio.': 'Envia una imagen o video con .s, o responde al archivo con .s.'});
             continue;
           }
-          let seconds=DEFAULT_SECONDS, quality='equilibrada', hasSeconds=false, hasQuality=false, invalid=false;
+          let seconds=DEFAULT_SECONDS, quality='equilibrada', hasSeconds=false, hasQuality=false, diagnostic=false, invalid=false;
           for(const arg of args) {
             if(/^\d+$/.test(arg)&&!hasSeconds) { seconds=Number(arg); hasSeconds=true; }
             else if(['alta','equilibrada','ligera'].includes(arg)&&!hasQuality) { quality=arg; hasQuality=true; }
+            else if(arg==='prueba'&&sound&&!diagnostic) diagnostic=true;
             else invalid=true;
           }
           if(invalid||seconds<1||seconds>10||(!video&&hasSeconds)) { await sock.sendMessage(jid,{text:'Uso: .sa o .sas [1-10] [alta|equilibrada|ligera], o .s para imagen/video sin sonido.'}); continue; }
@@ -180,7 +181,7 @@ async function connect() {
           conversionBusy=true;
           try {
             await sock.sendMessage(jid,{text:'Procesando '+(cmd==='.sas'?'sticker estatico con audio':sound?'sticker con audio':'sticker sin audio')+(video?' (hasta '+seconds+' s)':'')+'. Los videos complejos pueden tardar mas.'}).catch(()=>console.error('[SA] Aviso inicial no enviado'));
-            if(video) await sendSoundSticker(sock,jid,video,logger,{seconds,quality,sound,staticFrame:cmd==='.sas',kind});
+            if(video) await sendSoundSticker(sock,jid,video,logger,{seconds,quality,sound,staticFrame:cmd==='.sas',kind,diagnostic});
             else await sendStaticSticker(sock,jid,image,logger,{quality,kind});
           } catch(e) {
             await sock.sendMessage(jid,{text:e.message}).catch(()=>console.error('[SA] No se pudo avisar del error'));
@@ -190,7 +191,10 @@ async function connect() {
         if(cmd==='.status') {
           const ram=Math.round(process.memoryUsage().rss/1024/1024);
           const up=Math.floor((Date.now()-startedAt)/1000);
-          await sock.sendMessage(jid,{text:'Bot sound-3\nRAM del proceso Node: '+ram+' MiB\nTiempo activo: '+Math.floor(up/60)+' min '+up%60+' s\nConversion: '+(conversionBusy?'en curso':'libre')+'\nDuracion maxima: 10 s'});
+          const mib=async path=>{try{const n=Number((await readFile(path,'utf8')).trim());return Number.isFinite(n)?Math.round(n/1048576)+' MiB':'N/D';}catch{return 'N/D';}};
+          const containerRam=await mib('/sys/fs/cgroup/memory.current');
+          const peakRam=await mib('/sys/fs/cgroup/memory.peak');
+          await sock.sendMessage(jid,{text:'Bot sound-4\nRAM del proceso Node: '+ram+ ' MiB\nRAM del contenedor: '+containerRam+'\nPico RAM contenedor: '+peakRam+'\nTiempo activo: '+Math.floor(up/60)+' min '+up%60+' s\nConversion: '+(conversionBusy?'en curso':'libre')+'\nDuracion maxima: 10 s'});
           continue;
         }
         if(cmd==='.inspect') {
@@ -207,7 +211,7 @@ async function connect() {
           console.log('[INSPECT] Fuente:',source,'audio:',audio);
           continue;
         }
-        const response=cmd==='.ping'?'Pong!':'.ping — comprobar conexion\n.sa [1-10] [alta|equilibrada|ligera] — video con sonido\n.s — imagen/video sin sonido (mismas opciones para video)\n.sas [1-10] — primer fotograma del video con sonido\n.inspect — responder a sticker\n.status — estado del bot';
+        const response=cmd==='.ping'?'Pong!':'.ping — comprobar conexion\n.sa [1-10] [alta|equilibrada|ligera] — video con sonido\n.s — imagen/video sin sonido (mismas opciones para video)\n.sas [1-10] — imagen fija con sonido (experimental)\n.sa prueba / .sas prueba — diagnostico de reproduccion\n.inspect — responder a sticker\n.status — estado del bot';
         await sock.sendMessage(jid,{text:response});
         console.log('[TX] Respuesta enviada:',cmd);
       } catch(e) {
@@ -216,5 +220,5 @@ async function connect() {
     }
   });
 }
-console.log('[BOOT] Revision sound-3 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
+console.log('[BOOT] Revision sound-4 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
 await connect();
