@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import * as wa from 'baileys';
+import { brandSticker, stillAnimation, checkBrand } from './sticker-brand.js';
 const exec = promisify(execFile);
 const MAX_INPUT = 30 * 1024 * 1024;
 const MAX_STICKER = 500000;
@@ -79,7 +80,8 @@ async function encodeVisual(input,output,{animated,seconds,quality}) {
       const size=(await stat(output)).size;
       console.log('[WEBP] Perfil:',fps,'fps; calidad:',q,'; detalle:',detail,'; bytes:',size);
       if(size>MAX_STICKER) continue;
-      const buffer=await readFile(output);
+      const buffer=brandSticker(await readFile(output));
+      if(buffer.length>MAX_STICKER) continue;
       const info=webpInfo(buffer);
       if(!info.frames) {
         console.log('[WEBP] Sin fotogramas animados; se intenta imagen estatica.');
@@ -90,9 +92,9 @@ async function encodeVisual(input,output,{animated,seconds,quality}) {
     }
     // A genuinely static source can be encoded as a static sticker. Never silently
     // downgrade a moving source that simply exceeds the byte budget.
-    const lastSize=(await stat(output)).size;
-    if(lastSize>MAX_STICKER) throw Error('No cabe en 500 KB conservando la duracion. Prueba .sa 5 o .sas.');
-    if(webpInfo(await readFile(output)).frames) throw Error('No se pudo comprimir la animacion.');
+    const lastBuffer=brandSticker(await readFile(output));
+    if(lastBuffer.length>MAX_STICKER) throw Error('No cabe en 500 KB conservando la duracion. Prueba .sa 5 o .sas.');
+    if(webpInfo(lastBuffer).frames) throw Error('No se pudo comprimir la animacion.');
   }
   const levels=quality==='alta'?[80,65,45,25,10]:quality==='ligera'?[45,25,10]:[65,45,25,10];
   for(const detail of [512,256,128]) {
@@ -100,7 +102,8 @@ async function encodeVisual(input,output,{animated,seconds,quality}) {
       await ffmpeg(['-threads','1','-i',input,'-map','0:v:0','-frames:v','1','-an','-filter_threads','1','-vf',fit(detail),'-c:v','libwebp','-quality',String(q),'-threads','1',output],30000);
       const size=(await stat(output)).size;
       if(size<=STATIC_LIMIT) {
-        const buffer=await readFile(output);
+        const buffer=brandSticker(await readFile(output));
+        if(buffer.length>STATIC_LIMIT) continue;
         webpInfo(buffer);
         console.log('[WEBP] Imagen estatica lista:',size,'bytes');
         return {buffer,animated:false,info:{frames:0,duration:0}};
@@ -126,7 +129,7 @@ function verifyMedia(media,buffer,label) {
   const hash=createHash('sha256').update(buffer).digest();
   if(!hash.equals(Buffer.from(media.fileSha256))||Number(media.fileLength)!==buffer.length) throw Error('Integridad de '+label+' no coincide.');
 }
-export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SECONDS,quality='equilibrada',sound=true,staticFrame=false,kind='video',isImage=false}={}) {
+export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SECONDS,quality='equilibrada',sound=true,staticFrame=false,kind='video',isImage=false,diagnostic=false}={}) {
   if(!Number.isInteger(seconds)||seconds<1||seconds>MAX_SECONDS||!Object.hasOwn(PROFILES,quality)) throw Error('Duracion o calidad invalida.');
   const dir=await mkdtemp(join(tmpdir(),'sticker-'));
   let phase='descarga';
@@ -140,15 +143,29 @@ export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SE
     let audioData;
     if(sound) {phase='audio';audioData=await encodeAudio(input,audio,seconds);}
     phase='webp';
-    const visualData=await encodeVisual(input,sticker,{animated:!staticFrame&&!isImage,seconds,quality});
+    let visualData=await encodeVisual(input,sticker,{animated:!staticFrame&&!isImage,seconds,quality});
+    if(audioData&&!visualData.animated) {
+      // Some clients show a speaker but do not play truly static sound stickers.
+      // Keep a visually still image while giving the player an animation timeline.
+      const buffer=brandSticker(stillAnimation(visualData.buffer,audioData.duration*1000));
+      if(buffer.length>MAX_STICKER) throw Error('La animacion fija supera 500 KB.');
+      const info=webpInfo(buffer);
+      if(info.frames!==2) throw Error('Animacion fija invalida.');
+      visualData={buffer,animated:true,info};
+      console.log('[WEBP] Animacion fija:',info.duration,'ms');
+    }
+    checkBrand(visualData.buffer);
+    console.log('[EXIF] Firma Eternal incluida:',visualData.buffer.length,'bytes');
     phase='subida';
     const uploadOptions={upload:sock.waUploadToServer,logger,mediaUploadTimeoutMs:45000};
     const visual=await wa.prepareWAMessageMedia({sticker:visualData.buffer,mimetype:'image/webp',isAnimated:visualData.animated,width:512,height:512},uploadOptions);
     verifyMedia(visual.stickerMessage,visualData.buffer,'WebP');
+    let preparedAudio;
     if(audioData) {
       const prepared=await wa.prepareWAMessageMedia({audio:audioData.buffer,mimetype:'audio/ogg; codecs=opus',ptt:false,seconds:Math.max(1,Math.min(seconds,Math.ceil(audioData.duration)))},uploadOptions);
       verifyMedia(prepared.audioMessage,audioData.buffer,'audio');
-      visual.stickerMessage.audioMessage=prepared.audioMessage;
+      preparedAudio=prepared.audioMessage;
+      visual.stickerMessage.audioMessage=preparedAudio;
       phase='serializacion';
       const checked=wa.proto.Message.decode(wa.proto.Message.encode(visual).finish());
       verifyMedia(checked.stickerMessage?.audioMessage,audioData.buffer,'audio serializado');
@@ -157,6 +174,34 @@ export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SE
     phase='envio';
     await sock.relayMessage(jid,visual,{});
     console.log('[SA] Enviado; animado:',visualData.animated,'; audio:',sound,'; duracion visual ms:',visualData.info.duration);
+    if(diagnostic&&preparedAudio) {
+      // Compare the very same uploaded audio as a standalone audio message.
+      // Download and decrypt the remote reference before testing ordinary playback.
+      try {
+        const remote=await wa.downloadContentFromMessage(preparedAudio,'audio',{options:{timeout:20000,signal:AbortSignal.timeout(30000)}});
+        const parts=[];let bytes=0;
+        try {
+          for await(const part of remote) {
+            bytes+=part.length;
+            if(bytes>256000) throw Error('Audio remoto excede el limite.');
+            parts.push(part);
+          }
+        } finally {remote.destroy?.();}
+        const recovered=Buffer.concat(parts);
+        if(!recovered.equals(audioData.buffer)) throw Error('Audio remoto distinto del original.');
+        console.log('[DIAG] Audio remoto descargado y verificado:',bytes,'bytes');
+        await sock.sendMessage(jid,{text:'Diagnostico: audio remoto verificado. A continuacion va la misma referencia como audio normal.'});
+      } catch(e) {
+        console.error('[DIAG] Audio remoto:',safeError(e,dir));
+        await sock.sendMessage(jid,{text:'Diagnostico: no se pudo verificar el audio remoto. Intentare enviarlo como audio normal.'}).catch(()=>{});
+      }
+      try {
+        await sock.relayMessage(jid,{audioMessage:preparedAudio},{});
+        console.log('[DIAG] Audio independiente enviado');
+      } catch(e) {
+        console.error('[DIAG] Envio independiente:',safeError(e,dir));
+      }
+    }
   } catch(e) {
     console.error('[SA] Fallo fase:',phase,';',safeError(e,dir));
     const known=/^(Archivo supera|El archivo|El video|No cabe|Imagen estatica|Se agoto|Audio Opus|Contenedor Ogg)/.test(e?.message||'');
