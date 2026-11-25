@@ -136,8 +136,9 @@ async function connect() {
         const jid=msg.key?.remoteJid;
         if(!jid || msg.key.fromMe || !/@(s\.whatsapp\.net|lid)$/.test(jid)) continue;
         const m=wa.normalizeMessageContent(msg.message);
-        const text=(m?.conversation || m?.extendedTextMessage?.text || m?.videoMessage?.caption || m?.imageMessage?.caption || '').trim();
-        const [cmd,...args]=text.toLowerCase().split(/\s+/);
+        const text=(m?.conversation || m?.extendedTextMessage?.text || m?.videoMessage?.caption || m?.imageMessage?.caption || m?.documentMessage?.caption || '').trim();
+        const [rawCmd,...args]=text.toLowerCase().split(/\s+/);
+        const cmd=rawCmd.replace(/\.$/,'');
         if (/^\.pair(?:\s|$)/i.test(text)) { await handlePair(sock,msg,text); continue; }
         if (m?.stickerMessage && msg.key.id) {
           const auth=await authorized(sock,msg.key);
@@ -146,7 +147,7 @@ async function connect() {
             if(recentStickers.size>100) recentStickers.delete(recentStickers.keys().next().value);
           }
         }
-        if(!['.ping','.help','.sa','.s','.status','.inspect'].includes(cmd)) {
+        if(!['.ping','.help','.sa','.sas','.s','.status','.inspect'].includes(cmd)) {
           console.log('[RX] Mensaje privado recibido; sin comando reconocido');
           continue;
         }
@@ -154,24 +155,33 @@ async function connect() {
         const auth=await authorized(sock,msg.key);
         console.log('[AUTH]',auth.ok?'Permitido':'Rechazado','-',auth.reason);
         if(!auth.ok) continue;
-        if(cmd==='.sa'||cmd==='.s') {
+        if(['.sa','.sas','.s'].includes(cmd)) {
           const quoted=wa.normalizeMessageContent(m?.extendedTextMessage?.contextInfo?.quotedMessage);
-          const video=m?.videoMessage || quoted?.videoMessage;
-          const image=m?.imageMessage || quoted?.imageMessage;
-          const sound=cmd==='.sa';
-          if(!video && (sound||!image)) { await sock.sendMessage(jid,{text:sound?'Envia un video con sonido y el texto .sa, o responde a ese video con .sa.':'Envia una imagen o video con .s, o responde al archivo con .s.'}); continue; }
+          const direct=m?.videoMessage||m?.imageMessage||m?.documentMessage;
+          const source=direct?m:quoted;
+          const doc=source?.documentMessage;
+          const mime=String(doc?.mimetype||'').toLowerCase();
+          const video=source?.videoMessage || (mime.startsWith('video/')?doc:null);
+          const image=source?.imageMessage || (mime.startsWith('image/')?doc:null);
+          const kind=doc?'document':video?'video':'image';
+          const sound=cmd!=='.s';
+          if(!video && (sound||!image)) {
+            await sock.sendMessage(jid,{text:sound?'Envia o responde a un video con sonido. .sa crea una animacion; .sas usa el primer fotograma con audio.': 'Envia una imagen o video con .s, o responde al archivo con .s.'});
+            continue;
+          }
           let seconds=DEFAULT_SECONDS, quality='equilibrada', hasSeconds=false, hasQuality=false, invalid=false;
           for(const arg of args) {
             if(/^\d+$/.test(arg)&&!hasSeconds) { seconds=Number(arg); hasSeconds=true; }
             else if(['alta','equilibrada','ligera'].includes(arg)&&!hasQuality) { quality=arg; hasQuality=true; }
             else invalid=true;
           }
-          if(invalid||seconds<1||seconds>10||(!video&&hasSeconds)) { await sock.sendMessage(jid,{text:'Uso: .sa [1-10] [alta|equilibrada|ligera], o .s para imagen/video sin sonido.'}); continue; }
-          if(conversionBusy) { await sock.sendMessage(jid,{text:'Hay otra conversion en curso.'}); continue; }
+          if(invalid||seconds<1||seconds>10||(!video&&hasSeconds)) { await sock.sendMessage(jid,{text:'Uso: .sa o .sas [1-10] [alta|equilibrada|ligera], o .s para imagen/video sin sonido.'}); continue; }
+          if(conversionBusy) { await sock.sendMessage(jid,{text:'Hay otra conversion en curso. Intenta de nuevo cuando termine.'}); continue; }
           conversionBusy=true;
           try {
-            if(video) await sendSoundSticker(sock,jid,video,logger,{seconds,quality,sound});
-            else await sendStaticSticker(sock,jid,image,logger,{quality});
+            await sock.sendMessage(jid,{text:'Procesando '+(cmd==='.sas'?'sticker estatico con audio':sound?'sticker con audio':'sticker sin audio')+(video?' (hasta '+seconds+' s)':'')+'. Los videos complejos pueden tardar mas.'}).catch(()=>console.error('[SA] Aviso inicial no enviado'));
+            if(video) await sendSoundSticker(sock,jid,video,logger,{seconds,quality,sound,staticFrame:cmd==='.sas',kind});
+            else await sendStaticSticker(sock,jid,image,logger,{quality,kind});
           } catch(e) {
             await sock.sendMessage(jid,{text:e.message}).catch(()=>console.error('[SA] No se pudo avisar del error'));
           } finally { conversionBusy=false; }
@@ -180,7 +190,7 @@ async function connect() {
         if(cmd==='.status') {
           const ram=Math.round(process.memoryUsage().rss/1024/1024);
           const up=Math.floor((Date.now()-startedAt)/1000);
-          await sock.sendMessage(jid,{text:'Bot sound-2\nRAM del proceso Node: '+ram+' MiB\nTiempo activo: '+Math.floor(up/60)+' min '+up%60+' s\nConversion: '+(conversionBusy?'en curso':'libre')+'\nDuracion maxima: 10 s'});
+          await sock.sendMessage(jid,{text:'Bot sound-3\nRAM del proceso Node: '+ram+' MiB\nTiempo activo: '+Math.floor(up/60)+' min '+up%60+' s\nConversion: '+(conversionBusy?'en curso':'libre')+'\nDuracion maxima: 10 s'});
           continue;
         }
         if(cmd==='.inspect') {
@@ -197,7 +207,7 @@ async function connect() {
           console.log('[INSPECT] Fuente:',source,'audio:',audio);
           continue;
         }
-        const response=cmd==='.ping'?'Pong!':'.ping — comprobar conexion\n.sa [1-10] [alta|equilibrada|ligera] — video con sonido\n.s — imagen/video sin sonido (mismas opciones para video)\n.inspect — responder a sticker\n.status — estado del bot';
+        const response=cmd==='.ping'?'Pong!':'.ping — comprobar conexion\n.sa [1-10] [alta|equilibrada|ligera] — video con sonido\n.s — imagen/video sin sonido (mismas opciones para video)\n.sas [1-10] — primer fotograma del video con sonido\n.inspect — responder a sticker\n.status — estado del bot';
         await sock.sendMessage(jid,{text:response});
         console.log('[TX] Respuesta enviada:',cmd);
       } catch(e) {
@@ -206,5 +216,5 @@ async function connect() {
     }
   });
 }
-console.log('[BOOT] Revision sound-2 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
+console.log('[BOOT] Revision sound-3 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
 await connect();
