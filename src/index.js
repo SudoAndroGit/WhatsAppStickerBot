@@ -7,7 +7,7 @@ installSoundStickerProto();
 let conversionBusy = false;
 const recentStickers = new Map();
 const startedAt = Date.now();
-import { openStore, canonicalPhone, guestMatches } from './eternal-store.js';
+import { openStore, canonicalPhone, phoneVariants, guestMatches } from './eternal-store.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
@@ -24,6 +24,7 @@ const {state,saveCreds} = await wa.useMultiFileAuthState('/app/auth');
 let reconnectTimer;
 const store=await openStore();
 const selections=new Map();
+const recentMedia=new Map();
 const guestJobs=new Map();
 const adminCommands=new Set(['.adduser','.deluser','.users','.stats']);
 const conversionCommands=new Set(['.sa','.sas','.s','.recortar','.audio']);
@@ -196,11 +197,18 @@ async function connect() {
         const [rawCmd,...args]=text.toLowerCase().split(/\s+/);
         const cmd=rawCmd.replace(/\.$/,'');
         if (/^\.pair(?:\s|$)/i.test(text)) { await handlePair(sock,msg,text); continue; }
-        if (m?.stickerMessage && msg.key.id) {
-          const auth=await access(sock,msg.key);
+        let auth;
+        const directMedia=mediaOf(m);
+        if(directMedia&&msg.key.id) {
+          auth=await access(sock,msg.key);
           if(auth.ok) {
-            recentStickers.set(auth.actor+':'+msg.key.id,{animated:Boolean(m.stickerMessage.isAnimated),audio:Boolean(m.stickerMessage.audioMessage),time:Date.now()});
-            if(recentStickers.size>100) recentStickers.delete(recentStickers.keys().next().value);
+            const key=auth.actor+':'+msg.key.id;
+            recentMedia.set(key,{source:directMedia,time:Date.now()});
+            if(recentMedia.size>40)recentMedia.delete(recentMedia.keys().next().value);
+            if(m?.stickerMessage) {
+              recentStickers.set(key,{animated:Boolean(m.stickerMessage.isAnimated),audio:Boolean(m.stickerMessage.audioMessage),time:Date.now()});
+              if(recentStickers.size>100)recentStickers.delete(recentStickers.keys().next().value);
+            }
           }
         }
         if(!['.ping','.help','.status','.inspect'].includes(cmd)&&!adminCommands.has(cmd)&&!conversionCommands.has(cmd)) {
@@ -208,7 +216,7 @@ async function connect() {
           continue;
         }
         console.log('[RX] Comando:',cmd,'tipo de identificador:',jid.endsWith('@lid')?'LID':'PN');
-        const auth=await access(sock,msg.key);
+        auth??=await access(sock,msg.key);
         console.log('[AUTH]',auth.ok?'Permitido':'Rechazado','-',auth.reason);
         if(!auth.ok) continue;
         if(adminCommands.has(cmd)) {
@@ -225,15 +233,20 @@ async function connect() {
             if(phone===canonicalPhone(owner)){await sock.sendMessage(jid,{text:'El propietario no se modifica con este comando.'});continue;}
             try {
               const changed=cmd==='.adduser'?await store.add(phone):await store.remove(phone);
-              if(cmd==='.deluser'){selections.delete(phone);guestJobs.delete(phone);}
+              if(cmd==='.deluser'){selections.delete(phone);guestJobs.delete(phone);for(const key of recentMedia.keys())if(key.startsWith(phone+':'))recentMedia.delete(key);}
+              if(cmd==='.adduser') {
+                try {await sock.signalRepository?.lidMapping?.getLIDsForPNs(phoneVariants(phone).map(p=>p+'@s.whatsapp.net'));}catch {console.log('[AUTH] Mapeo inicial de invitado no disponible');}
+              }
               await sock.sendMessage(jid,{text:changed?(cmd==='.adduser'?'Invitado autorizado. Puede escribirle al bot en privado.':'Autorización revocada.'):'No hubo cambios en la lista.'});
             }catch(e){await sock.sendMessage(jid,{text:e.message==='Limite de 30 invitados.'?e.message:'No se pudo guardar la autorización.'});}
           }
           continue;
         }
         if(conversionCommands.has(cmd)) {
-          const quoted=wa.normalizeMessageContent(m?.extendedTextMessage?.contextInfo?.quotedMessage);
-          const source=mediaOf(m)||mediaOf(quoted);
+          const context=m?.extendedTextMessage?.contextInfo;
+          const quoted=wa.normalizeMessageContent(context?.quotedMessage);
+          const cached=recentMedia.get(auth.actor+':'+context?.stanzaId);
+          const source=directMedia||(cached&&Date.now()-cached.time<5*60*1000?cached.source:null)||mediaOf(quoted);
           let sound=cmd==='.sa'||cmd==='.sas'||cmd==='.audio',staticFrame=cmd==='.sas';
           let cropCommand=cmd==='.recortar';
           const optsArgs=[...args];
