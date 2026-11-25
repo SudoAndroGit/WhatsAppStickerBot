@@ -20,10 +20,11 @@ const PROFILES = {
   equilibrada: [[12,50,512],[10,35,512],[8,20,512],[6,10,512],...FALLBACK],
   ligera: [[10,35,512],[8,20,512],[6,10,512],...FALLBACK]
 };
-function fit(detail=512) {
+function fit(detail=512,crop=false) {
   const scale='scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear';
   const soften=detail<512?'scale='+detail+':'+detail+':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=area,':'';
-  return soften+scale+',format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1';
+  const center=crop?"crop='min(iw,ih)':'min(iw,ih)',":'';
+  return center+soften+scale+',format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1';
 }
 function safeError(e,dir) {
   const detail=String(e?.stderr || e?.message || e?.name || 'Error').replaceAll(dir,'[tmp]').replace(/https?:\/\/\S+/g,'[url]').replace(/[\r\n]+/g,' | ').slice(0,500);
@@ -69,14 +70,14 @@ function webpInfo(buffer) {
   }
   return {frames,duration};
 }
-async function encodeVisual(input,output,{animated,seconds,quality}) {
+async function encodeVisual(input,output,{animated,seconds,quality,crop=false}) {
   if(animated) {
     const profiles=PROFILES[quality];
     const deadline=Date.now()+240000;
     for(const [fps,q,detail] of profiles) {
       const remaining=deadline-Date.now();
       if(remaining<1000) throw Error('Se agoto el tiempo total de compresion.');
-      await ffmpeg(['-threads','1','-i',input,'-t',String(seconds),'-map','0:v:0','-an','-filter_threads','1','-vf','fps='+fps+','+fit(detail),'-c:v','libwebp_anim','-quality',String(q),'-loop','0','-threads','1',output],Math.min(75000,remaining));
+      await ffmpeg(['-threads','1','-i',input,'-t',String(seconds),'-map','0:v:0','-an','-filter_threads','1','-vf','fps='+fps+','+fit(detail,crop),'-c:v','libwebp_anim','-quality',String(q),'-loop','0','-threads','1',output],Math.min(75000,remaining));
       const size=(await stat(output)).size;
       console.log('[WEBP] Perfil:',fps,'fps; calidad:',q,'; detalle:',detail,'; bytes:',size);
       if(size>MAX_STICKER) continue;
@@ -99,7 +100,7 @@ async function encodeVisual(input,output,{animated,seconds,quality}) {
   const levels=quality==='alta'?[80,65,45,25,10]:quality==='ligera'?[45,25,10]:[65,45,25,10];
   for(const detail of [512,256,128]) {
     for(const q of levels) {
-      await ffmpeg(['-threads','1','-i',input,'-map','0:v:0','-frames:v','1','-an','-filter_threads','1','-vf',fit(detail),'-c:v','libwebp','-quality',String(q),'-threads','1',output],30000);
+      await ffmpeg(['-threads','1','-i',input,'-map','0:v:0','-frames:v','1','-an','-filter_threads','1','-vf',fit(detail,crop),'-c:v','libwebp','-quality',String(q),'-threads','1',output],30000);
       const size=(await stat(output)).size;
       if(size<=STATIC_LIMIT) {
         const buffer=brandSticker(await readFile(output));
@@ -112,7 +113,7 @@ async function encodeVisual(input,output,{animated,seconds,quality}) {
   }
   throw Error('Imagen estatica supera 100 KB incluso comprimida.');
 }
-async function encodeAudio(input,output,seconds,compatible=false) {
+async function encodeAudio(input,output,seconds,compatible=true) {
   const options=compatible?['-af','asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0','-b:a','32k','-vbr','off','-frame_duration','20','-application','audio','-map_metadata','-1']:['-b:a','48k'];
   await ffmpeg(['-threads','1','-i',input,'-t',String(seconds),'-map','0:a:0','-vn','-c:a','libopus','-ac','1','-ar','48000',...options,output]);
   const meta=await probe(output);
@@ -130,21 +131,46 @@ function verifyMedia(media,buffer,label) {
   const hash=createHash('sha256').update(buffer).digest();
   if(!hash.equals(Buffer.from(media.fileSha256))||Number(media.fileLength)!==buffer.length) throw Error('Integridad de '+label+' no coincide.');
 }
-export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SECONDS,quality='equilibrada',sound=true,staticFrame=false,kind='video',isImage=false,diagnostic=false,compatible=false}={}) {
+export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SECONDS,quality='equilibrada',sound=true,staticFrame=false,kind='video',isImage=false,diagnostic=false,compatible=true,crop=false,audioSource=null}={}) {
   if(!Number.isInteger(seconds)||seconds<1||seconds>MAX_SECONDS||!Object.hasOwn(PROFILES,quality)) throw Error('Duracion o calidad invalida.');
   const dir=await mkdtemp(join(tmpdir(),'sticker-'));
   let phase='descarga';
   try {
-    const input=join(dir,'input'),sticker=join(dir,'sticker.webp'),audio=join(dir,'audio.ogg');
+    const input=join(dir,'input'),sticker=join(dir,'sticker.webp'),audio=join(dir,'audio.ogg'),external=join(dir,'external-audio');
     await downloadMedia(media,input,kind);
     phase='entrada';
-    const inputMeta=await probe(input);
-    if(!inputMeta.streams?.some(s=>s.codec_type==='video')) throw Error('El archivo no contiene imagen o video.');
-    if(sound&&!inputMeta.streams.some(s=>s.codec_type==='audio')) throw Error('El video no contiene una pista de audio.');
-    let audioData;
-    if(sound) {phase='audio';audioData=await encodeAudio(input,audio,seconds,compatible);}
+    if(kind==='sticker'&&!audioSource) throw Error('Para usar un sticker existente, selecciona un audio con .audio.');
+    let audioData,visualData;
+    if(kind==='sticker') {
+      // Preserve existing animation without decoding animated WebP with FFmpeg.
+      const source=await readFile(input);
+      const info=webpInfo(source);
+      if(info.frames) {
+        if(crop) throw Error('El recorte de stickers animados existentes no esta disponible.');
+        if(source.toString('ascii',12,16)!=='VP8X'||source.readUIntLE(24,3)!==511||source.readUIntLE(27,3)!==511) throw Error('El sticker animado debe medir 512 x 512.');
+        if(info.duration>seconds*1000||info.duration<=0) throw Error('El sticker animado supera la duracion seleccionada.');
+        const buffer=brandSticker(source);
+        if(buffer.length>MAX_STICKER) throw Error('El sticker supera 500 KB con la firma.');
+        visualData={buffer,animated:true,info};
+      } else {
+        visualData=await encodeVisual(input,sticker,{animated:false,seconds,quality,crop});
+      }
+    } else {
+      const inputMeta=await probe(input);
+      if(!inputMeta.streams?.some(s=>s.codec_type==='video')) throw Error('El archivo no contiene imagen o video.');
+      if(sound&&!audioSource&&!inputMeta.streams.some(s=>s.codec_type==='audio')) throw Error('El video no contiene una pista de audio.');
+      if(sound&&!audioSource) {phase='audio';audioData=await encodeAudio(input,audio,seconds,compatible);}
+      phase='webp';
+      visualData=await encodeVisual(input,sticker,{animated:!staticFrame&&!isImage,seconds,quality,crop});
+    }
+    if(audioSource) {
+      phase='descarga audio';
+      await downloadMedia(audioSource.media,external,audioSource.kind);
+      phase='audio';
+      const audioLimit=visualData.animated?Math.min(seconds,visualData.info.duration/1000):seconds;
+      audioData=await encodeAudio(external,audio,audioLimit,compatible);
+    }
     phase='webp';
-    let visualData=await encodeVisual(input,sticker,{animated:!staticFrame&&!isImage,seconds,quality});
     if(audioData&&!visualData.animated) {
       // Some clients show a speaker but do not play truly static sound stickers.
       // Keep a visually still image while giving the player an animation timeline.
@@ -175,7 +201,7 @@ export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SE
     }
     phase='envio';
     await sock.relayMessage(jid,visual,{});
-    console.log('[SA] Enviado; animado:',visualData.animated,'; audio:',sound,'; duracion visual ms:',visualData.info.duration);
+    console.log('[SA] Enviado; animado:',visualData.animated,'; audio:',Boolean(audioData),'; duracion visual ms:',visualData.info.duration);
     if(diagnostic&&preparedAudio) {
       // Compare the very same uploaded audio as a standalone audio message.
       // Download and decrypt the remote reference before testing ordinary playback.
@@ -206,7 +232,7 @@ export async function sendSoundSticker(sock,jid,media,logger,{seconds=DEFAULT_SE
     }
   } catch(e) {
     console.error('[SA] Fallo fase:',phase,';',safeError(e,dir));
-    const known=/^(Archivo supera|El archivo|El video|No cabe|Imagen estatica|Se agoto|Audio Opus|Contenedor Ogg)/.test(e?.message||'');
+    const known=/^(Archivo supera|El archivo|El video|El sticker|El recorte|Para usar|No cabe|Imagen estatica|Se agoto|Audio Opus|Contenedor Ogg)/.test(e?.message||'');
     throw Error(known?e.message:'No pude crear el sticker (fase '+phase+'). Revisa el registro.');
   } finally {await rm(dir,{recursive:true,force:true});}
 }
