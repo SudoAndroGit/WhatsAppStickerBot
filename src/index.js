@@ -1,6 +1,8 @@
 import * as wa from 'baileys';
 import qr from 'qrcode-terminal';
 import pino from 'pino';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
 
 const owner = (process.env.OWNER_PHONE || '').trim();
 if (!/^\d{8,15}$/.test(owner)) throw new Error('Configura OWNER_PHONE en .env');
@@ -10,9 +12,52 @@ const logger = pino({level:'silent'});
 const makeSocket = wa.makeWASocket || wa.default?.makeWASocket || wa.default;
 const {state,saveCreds} = await wa.useMultiFileAuthState('/app/auth');
 let reconnectTimer;
+const bindingPath = '/app/auth/owner-binding.json';
+const pairMode = process.env.OWNER_PAIR === '1';
+let binding = null;
+try {
+  const saved = JSON.parse(await readFile(bindingPath, 'utf8'));
+  if (!Array.isArray(saved.ids) || !saved.ids.length || !saved.ids.every(id => typeof id === 'string' && /^\d+@(lid|s\.whatsapp\.net)$/.test(id))) throw new Error('Autorizacion guardada invalida');
+  binding = saved.ids;
+} catch (e) {
+  if (e.code !== 'ENOENT') throw e;
+}
+let pairCode = null;
+let pairExpires = 0;
+let pairing = false;
+function privateIds(key) {
+  return [...new Set([key.remoteJid,key.remoteJidAlt].filter(Boolean).map(normalize).filter(id => /^\d+@(lid|s\.whatsapp\.net)$/.test(id)))];
+}
+function startPairing() {
+  if (!pairMode || binding || pairing || pairExpires) return;
+  pairCode = randomBytes(12).toString('hex');
+  pairExpires = Date.now() + 10 * 60 * 1000;
+  console.log('[PAIR] Envia desde tu cuenta principal: .pair ' + pairCode);
+  console.log('[PAIR] Codigo privado, valido 10 minutos. No compartas esta linea.');
+}
+async function handlePair(sock, msg, text) {
+  if (!pairMode || binding || pairing || !pairCode || Date.now() > pairExpires) return;
+  const match = /^\.pair ([a-f0-9]{24})$/i.exec(text);
+  if (!match || !timingSafeEqual(Buffer.from(match[1].toLowerCase()), Buffer.from(pairCode))) return;
+  const ids = privateIds(msg.key);
+  if (!ids.length) return;
+  pairing = true;
+  pairCode = null;
+  try {
+    await writeFile(bindingPath, JSON.stringify({ids}) + '\n', {flag:'wx',mode:0o600});
+    binding = ids;
+    console.log('[PAIR] Propietario autorizado y guardado. Codigo invalidado.');
+    await sock.sendMessage(msg.key.remoteJid,{text:'Cuenta autorizada. Envia .ping para probar.'});
+  } finally { pairing = false; }
+}
 
 async function authorized(sock, key) {
-  const ids = [key.remoteJid, key.remoteJidAlt].filter(Boolean).map(normalize);
+  const ids = privateIds(key);
+  if (binding) {
+    const ok = ids.some(id => binding.includes(id));
+    return {ok,reason:ok?'propietario vinculado':'identificador no vinculado'};
+  }
+  if (pairMode) return {ok:false,reason:'vinculacion pendiente'};
   const pns = ids.filter(id => id.endsWith('@s.whatsapp.net'));
   if (pns.includes(ownerJid)) return {ok:true, reason:'numero autorizado'};
   const lids = ids.filter(id => id.endsWith('@lid'));
@@ -44,7 +89,11 @@ async function connect() {
       console.log('[WA] Escanea el QR con la cuenta secundaria');
       qr.generate(code,{small:true});
     }
-    if(connection==='open') console.log('[WA] WhatsApp conectado. Esperando comandos privados.');
+    if(connection==='open') {
+      console.log('[WA] WhatsApp conectado. Esperando comandos privados.');
+      if(binding) console.log('[AUTH] Propietario vinculado previamente.');
+      startPairing();
+    }
     if(connection==='close'){
       const status=lastDisconnect?.error?.output?.statusCode;
       console.log('[WA] Conexion cerrada:',status ?? 'desconocido');
@@ -66,6 +115,7 @@ async function connect() {
         const m=wa.normalizeMessageContent(msg.message);
         const text=(m?.conversation || m?.extendedTextMessage?.text || m?.videoMessage?.caption || '').trim();
         const cmd=text.toLowerCase();
+        if (cmd.startsWith('.pair ')) { await handlePair(sock,msg,text); continue; }
         if(!['.ping','.help','.sa'].includes(cmd)) {
           console.log('[RX] Mensaje privado recibido; sin comando reconocido');
           continue;
