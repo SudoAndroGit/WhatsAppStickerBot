@@ -2,9 +2,11 @@ import * as wa from 'baileys';
 import qr from 'qrcode-terminal';
 import pino from 'pino';
 import { installSoundStickerProto } from './sticker-proto.js';
-import { sendSoundSticker } from './sound-sticker.js';
+import { sendSoundSticker, sendStaticSticker, DEFAULT_SECONDS } from './sound-sticker.js';
 installSoundStickerProto();
 let conversionBusy = false;
+const recentStickers = new Map();
+const startedAt = Date.now();
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
@@ -134,10 +136,17 @@ async function connect() {
         const jid=msg.key?.remoteJid;
         if(!jid || msg.key.fromMe || !/@(s\.whatsapp\.net|lid)$/.test(jid)) continue;
         const m=wa.normalizeMessageContent(msg.message);
-        const text=(m?.conversation || m?.extendedTextMessage?.text || m?.videoMessage?.caption || '').trim();
-        const cmd=text.toLowerCase();
+        const text=(m?.conversation || m?.extendedTextMessage?.text || m?.videoMessage?.caption || m?.imageMessage?.caption || '').trim();
+        const [cmd,...args]=text.toLowerCase().split(/\s+/);
         if (/^\.pair(?:\s|$)/i.test(text)) { await handlePair(sock,msg,text); continue; }
-        if(!['.ping','.help','.sa','.inspect'].includes(cmd)) {
+        if (m?.stickerMessage && msg.key.id) {
+          const auth=await authorized(sock,msg.key);
+          if(auth.ok) {
+            recentStickers.set(msg.key.id,{animated:Boolean(m.stickerMessage.isAnimated),audio:Boolean(m.stickerMessage.audioMessage),time:Date.now()});
+            if(recentStickers.size>100) recentStickers.delete(recentStickers.keys().next().value);
+          }
+        }
+        if(!['.ping','.help','.sa','.s','.status','.inspect'].includes(cmd)) {
           console.log('[RX] Mensaje privado recibido; sin comando reconocido');
           continue;
         }
@@ -145,28 +154,50 @@ async function connect() {
         const auth=await authorized(sock,msg.key);
         console.log('[AUTH]',auth.ok?'Permitido':'Rechazado','-',auth.reason);
         if(!auth.ok) continue;
-        if(cmd==='.sa') {
+        if(cmd==='.sa'||cmd==='.s') {
           const quoted=wa.normalizeMessageContent(m?.extendedTextMessage?.contextInfo?.quotedMessage);
           const video=m?.videoMessage || quoted?.videoMessage;
-          if(!video) { await sock.sendMessage(jid,{text:'Envia un video con sonido y el texto .sa, o responde a ese video con .sa.'}); continue; }
+          const image=m?.imageMessage || quoted?.imageMessage;
+          const sound=cmd==='.sa';
+          if(!video && (sound||!image)) { await sock.sendMessage(jid,{text:sound?'Envia un video con sonido y el texto .sa, o responde a ese video con .sa.':'Envia una imagen o video con .s, o responde al archivo con .s.'}); continue; }
+          let seconds=DEFAULT_SECONDS, quality='equilibrada', hasSeconds=false, hasQuality=false, invalid=false;
+          for(const arg of args) {
+            if(/^\d+$/.test(arg)&&!hasSeconds) { seconds=Number(arg); hasSeconds=true; }
+            else if(['alta','equilibrada','ligera'].includes(arg)&&!hasQuality) { quality=arg; hasQuality=true; }
+            else invalid=true;
+          }
+          if(invalid||seconds<1||seconds>10||(!video&&hasSeconds)) { await sock.sendMessage(jid,{text:'Uso: .sa [1-10] [alta|equilibrada|ligera], o .s para imagen/video sin sonido.'}); continue; }
           if(conversionBusy) { await sock.sendMessage(jid,{text:'Hay otra conversion en curso.'}); continue; }
           conversionBusy=true;
           try {
-            await sendSoundSticker(sock,jid,video,logger);
+            if(video) await sendSoundSticker(sock,jid,video,logger,{seconds,quality,sound});
+            else await sendStaticSticker(sock,jid,image,logger,{quality});
           } catch(e) {
             await sock.sendMessage(jid,{text:e.message}).catch(()=>console.error('[SA] No se pudo avisar del error'));
           } finally { conversionBusy=false; }
           continue;
         }
-        if(cmd==='.inspect') {
-          const quoted=wa.normalizeMessageContent(m?.extendedTextMessage?.contextInfo?.quotedMessage);
-          const sticker=quoted?.stickerMessage;
-          const result=sticker?'Sticker detectado. Animado: '+(sticker.isAnimated?'si':'no')+'. Audio integrado (campo 26): '+(sticker.audioMessage?'si':'no')+'.':'Responde a un sticker con .inspect. No se detecto StickerMessage en la cita.';
-          await sock.sendMessage(jid,{text:result});
-          console.log('[INSPECT] Sticker:',Boolean(sticker),'audio:',Boolean(sticker?.audioMessage));
+        if(cmd==='.status') {
+          const ram=Math.round(process.memoryUsage().rss/1024/1024);
+          const up=Math.floor((Date.now()-startedAt)/1000);
+          await sock.sendMessage(jid,{text:'Bot sound-2\nRAM del proceso Node: '+ram+' MiB\nTiempo activo: '+Math.floor(up/60)+' min '+up%60+' s\nConversion: '+(conversionBusy?'en curso':'libre')+'\nDuracion maxima: 10 s'});
           continue;
         }
-        const response=cmd==='.ping'?'Pong!':'.ping | .sa (video con sonido) | .inspect (responder a sticker recibido)';
+        if(cmd==='.inspect') {
+          const ctx=m?.extendedTextMessage?.contextInfo;
+          const quoted=wa.normalizeMessageContent(ctx?.quotedMessage);
+          const sticker=quoted?.stickerMessage;
+          const cached=recentStickers.get(ctx?.stanzaId);
+          const direct=cached && Date.now()-cached.time<30*60*1000 ? cached : null;
+          const animated=direct?.animated ?? Boolean(sticker?.isAnimated);
+          const audio=Boolean(direct?.audio || sticker?.audioMessage);
+          const source=direct?'recepcion original y cita':'solo cita';
+          const result=(sticker||direct)?'Sticker detectado. Animado: '+(animated?'si':'no')+'. Audio (campo 26): '+(audio?'detectado':'no detectado; no descarta sonido')+'. Fuente: '+source+'.':'Responde a un sticker con .inspect.';
+          await sock.sendMessage(jid,{text:result});
+          console.log('[INSPECT] Fuente:',source,'audio:',audio);
+          continue;
+        }
+        const response=cmd==='.ping'?'Pong!':'.ping — comprobar conexion\n.sa [1-10] [alta|equilibrada|ligera] — video con sonido\n.s — imagen/video sin sonido (mismas opciones para video)\n.inspect — responder a sticker\n.status — estado del bot';
         await sock.sendMessage(jid,{text:response});
         console.log('[TX] Respuesta enviada:',cmd);
       } catch(e) {
@@ -175,5 +206,5 @@ async function connect() {
     }
   });
 }
-console.log('[BOOT] Revision sound-1 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
+console.log('[BOOT] Revision sound-2 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
 await connect();
