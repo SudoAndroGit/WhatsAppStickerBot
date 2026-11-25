@@ -7,6 +7,7 @@ installSoundStickerProto();
 let conversionBusy = false;
 const recentStickers = new Map();
 const startedAt = Date.now();
+import { openStore, canonicalPhone, guestMatches } from './eternal-store.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
@@ -21,6 +22,11 @@ const logger = pino({level:'silent'});
 const makeSocket = wa.makeWASocket || wa.default?.makeWASocket || wa.default;
 const {state,saveCreds} = await wa.useMultiFileAuthState('/app/auth');
 let reconnectTimer;
+const store=await openStore();
+const selections=new Map();
+const guestJobs=new Map();
+const adminCommands=new Set(['.adduser','.deluser','.users','.stats']);
+const conversionCommands=new Set(['.sa','.sas','.s','.recortar','.audio']);
 const bindingPath = '/app/auth/owner-binding.json';
 const pairMode = process.env.OWNER_PAIR === '1';
 let binding = null;
@@ -104,6 +110,56 @@ async function authorized(sock, key) {
   return {ok:false, reason:'LID no coincide o no pudo verificarse'};
 }
 
+async function access(sock,key) {
+  const own=await authorized(sock,key);
+  if(own.ok)return {...own,role:'owner',actor:'owner'};
+  if(pairMode)return own;
+  const guests=store.snapshot().guests;
+  if(!guests.length)return own;
+  const ids=privateIds(key);
+  const pns=ids.filter(id=>id.endsWith('@s.whatsapp.net'));
+  for(const lid of ids.filter(id=>id.endsWith('@lid'))) {
+    if(guestMatches(pns,guests))break;
+    try {
+      const pn=await sock.signalRepository?.lidMapping?.getPNForLID(lid);
+      if(pn)pns.push(normalize(pn));
+    } catch {}
+  }
+  const phone=guests.find(p=>guestMatches(pns,[p]));
+  return phone?{ok:true,role:'guest',actor:phone,reason:'invitado autorizado'}:own;
+}
+function mediaOf(source) {
+  const doc=source?.documentMessage;
+  const mime=String(doc?.mimetype||'').toLowerCase();
+  if(source?.videoMessage)return {media:source.videoMessage,kind:'video',type:'video'};
+  if(source?.imageMessage)return {media:source.imageMessage,kind:'image',type:'image'};
+  if(source?.stickerMessage)return {media:source.stickerMessage,kind:'sticker',type:'sticker'};
+  if(source?.audioMessage)return {media:source.audioMessage,kind:'audio',type:'audio'};
+  if(doc) {
+    const type=['video','image','audio'].find(t=>mime.startsWith(t+'/'));
+    if(type)return {media:doc,kind:'document',type};
+  }
+  return null;
+}
+function parseOptions(args,sound) {
+  let seconds=DEFAULT_SECONDS,quality='equilibrada',hasSeconds=false,hasQuality=false,diagnostic=false,compatible=true,hasProfile=false,crop=false,invalid=false;
+  for(const arg of args) {
+    if(/^\d+$/.test(arg)&&!hasSeconds){seconds=Number(arg);hasSeconds=true;}
+    else if(['alta','equilibrada','ligera'].includes(arg)&&!hasQuality){quality=arg;hasQuality=true;}
+    else if(arg==='prueba'&&sound&&!diagnostic)diagnostic=true;
+    else if(['compatible','original'].includes(arg)&&sound&&!hasProfile){compatible=arg==='compatible';hasProfile=true;}
+    else if(arg==='recortar'&&!crop)crop=true;
+    else invalid=true;
+  }
+  return {seconds,quality,hasSeconds,diagnostic,compatible,crop,invalid:invalid||seconds<1||seconds>10};
+}
+function guestAllowed(auth) {
+  if(auth.role==='owner')return true;
+  if(!store.snapshot().guests.includes(auth.actor))return false;
+  const now=Date.now(),jobs=(guestJobs.get(auth.actor)||[]).filter(t=>now-t<5*60*1000);
+  if(jobs.length>=5||(jobs.length&&now-jobs.at(-1)<10000))return false;
+  jobs.push(now);guestJobs.set(auth.actor,jobs);return true;
+}
 async function connect() {
   const sock = makeSocket({auth:state,logger,markOnlineOnConnect:false,syncFullHistory:false});
   sock.ev.on('creds.update',saveCreds);
@@ -141,68 +197,99 @@ async function connect() {
         const cmd=rawCmd.replace(/\.$/,'');
         if (/^\.pair(?:\s|$)/i.test(text)) { await handlePair(sock,msg,text); continue; }
         if (m?.stickerMessage && msg.key.id) {
-          const auth=await authorized(sock,msg.key);
+          const auth=await access(sock,msg.key);
           if(auth.ok) {
-            recentStickers.set(msg.key.id,{animated:Boolean(m.stickerMessage.isAnimated),audio:Boolean(m.stickerMessage.audioMessage),time:Date.now()});
+            recentStickers.set(auth.actor+':'+msg.key.id,{animated:Boolean(m.stickerMessage.isAnimated),audio:Boolean(m.stickerMessage.audioMessage),time:Date.now()});
             if(recentStickers.size>100) recentStickers.delete(recentStickers.keys().next().value);
           }
         }
-        if(!['.ping','.help','.sa','.sas','.s','.status','.inspect'].includes(cmd)) {
+        if(!['.ping','.help','.status','.inspect'].includes(cmd)&&!adminCommands.has(cmd)&&!conversionCommands.has(cmd)) {
           console.log('[RX] Mensaje privado recibido; sin comando reconocido');
           continue;
         }
         console.log('[RX] Comando:',cmd,'tipo de identificador:',jid.endsWith('@lid')?'LID':'PN');
-        const auth=await authorized(sock,msg.key);
+        const auth=await access(sock,msg.key);
         console.log('[AUTH]',auth.ok?'Permitido':'Rechazado','-',auth.reason);
         if(!auth.ok) continue;
-        if(['.sa','.sas','.s'].includes(cmd)) {
+        if(adminCommands.has(cmd)) {
+          if(auth.role!=='owner'){await sock.sendMessage(jid,{text:'Comando reservado al propietario.'});continue;}
+          if(cmd==='.users'){
+            const guests=store.snapshot().guests;
+            await sock.sendMessage(jid,{text:'🌸 Invitados ('+guests.length+'/30)\n'+(guests.length?guests.map(p=>'• +'+p).join('\n'):'Sin invitados.')});
+          } else if(cmd==='.stats'){
+            const d=store.snapshot(),s=d.stats;
+            await sock.sendMessage(jid,{text:'🌸 Estadísticas Eternal\nDesde: '+d.since.slice(0,10)+' UTC\nTotal enviados: '+Object.values(s).reduce((a,b)=>a+b,0)+'\nAnimados con audio: '+s.animatedSound+'\nImagen fija con audio: '+s.stillSound+'\nSin audio: '+s.silent+'\nCon audio independiente: '+s.audio+'\nInvitados: '+d.guests.length});
+          } else {
+            const phone=args.length===1?canonicalPhone(args[0]):null;
+            if(!phone){await sock.sendMessage(jid,{text:'Uso: '+cmd+' seguido del número internacional (sin espacios).'});continue;}
+            if(phone===canonicalPhone(owner)){await sock.sendMessage(jid,{text:'El propietario no se modifica con este comando.'});continue;}
+            try {
+              const changed=cmd==='.adduser'?await store.add(phone):await store.remove(phone);
+              if(cmd==='.deluser'){selections.delete(phone);guestJobs.delete(phone);}
+              await sock.sendMessage(jid,{text:changed?(cmd==='.adduser'?'Invitado autorizado. Puede escribirle al bot en privado.':'Autorización revocada.'):'No hubo cambios en la lista.'});
+            }catch(e){await sock.sendMessage(jid,{text:e.message==='Limite de 30 invitados.'?e.message:'No se pudo guardar la autorización.'});}
+          }
+          continue;
+        }
+        if(conversionCommands.has(cmd)) {
           const quoted=wa.normalizeMessageContent(m?.extendedTextMessage?.contextInfo?.quotedMessage);
-          const direct=m?.videoMessage||m?.imageMessage||m?.documentMessage;
-          const source=direct?m:quoted;
-          const doc=source?.documentMessage;
-          const mime=String(doc?.mimetype||'').toLowerCase();
-          const video=source?.videoMessage || (mime.startsWith('video/')?doc:null);
-          const image=source?.imageMessage || (mime.startsWith('image/')?doc:null);
-          const kind=doc?'document':video?'video':'image';
-          const sound=cmd!=='.s';
-          if(!video && (sound||!image)) {
-            await sock.sendMessage(jid,{text:sound?'Envia o responde a un video con sonido. .sa crea una animacion; .sas usa el primer fotograma con audio.': 'Envia una imagen o video con .s, o responde al archivo con .s.'});
-            continue;
+          const source=mediaOf(m)||mediaOf(quoted);
+          let sound=cmd==='.sa'||cmd==='.sas'||cmd==='.audio',staticFrame=cmd==='.sas';
+          let cropCommand=cmd==='.recortar';
+          const optsArgs=[...args];
+          if(cropCommand&&['sa','sas','s'].includes(optsArgs[0])) {
+            const mode=optsArgs.shift();sound=mode!=='s';staticFrame=mode==='sas';
           }
-          let seconds=DEFAULT_SECONDS, quality='equilibrada', hasSeconds=false, hasQuality=false, diagnostic=false, compatible=false, invalid=false;
-          for(const arg of args) {
-            if(/^\d+$/.test(arg)&&!hasSeconds) { seconds=Number(arg); hasSeconds=true; }
-            else if(['alta','equilibrada','ligera'].includes(arg)&&!hasQuality) { quality=arg; hasQuality=true; }
-            else if(arg==='prueba'&&sound&&!diagnostic) diagnostic=true;
-            else if(arg==='compatible'&&sound&&!compatible) compatible=true;
-            else invalid=true;
+          const opts=parseOptions(optsArgs,sound);
+          opts.crop=opts.crop||cropCommand;
+          if(opts.invalid){await sock.sendMessage(jid,{text:'Opciones: [1-10] [alta|equilibrada|ligera] [recortar] [original|compatible] [prueba]. Las opciones de audio requieren sonido.'});continue;}
+          if(!source){await sock.sendMessage(jid,{text:cmd==='.audio'?'Responde con .audio a una imagen, video o sticker. Después responde con .audio al audio que quieras usar.':'Envía una imagen o video con el comando, o responde al archivo.'});continue;}
+          let visual=source,audioSource=null;
+          if(cmd==='.audio') {
+            if(source.type!=='audio'){
+              selections.set(auth.actor,{source,opts,expires:Date.now()+5*60*1000});
+              await sock.sendMessage(jid,{text:'🌸 Imagen, video o sticker seleccionado durante 5 minutos. Envía una nota de voz o audio y respóndele con .audio. También puedes enviar un documento de audio con ese texto.'});continue;
+            }
+            const selected=selections.get(auth.actor);
+            if(!selected||selected.expires<Date.now()){
+              selections.delete(auth.actor);
+              await sock.sendMessage(jid,{text:'Primero responde con .audio a la imagen, video o sticker que deseas utilizar.'});continue;
+            }
+            visual=selected.source;audioSource=source;
+            // Options supplied in the first step apply; second step can simply be .audio.
+            Object.assign(opts,selected.opts,optsArgs.length?opts:{});
+          } else if(source.type==='audio'||source.type==='sticker'||(sound&&source.type!=='video')){
+            await sock.sendMessage(jid,{text:sound?'Envía un video con sonido, o usa .audio para combinar una imagen y un audio.':'Envía una imagen o video para crear el sticker.'});continue;
           }
-          if(invalid||seconds<1||seconds>10||(!video&&hasSeconds)) { await sock.sendMessage(jid,{text:'Uso: .sa o .sas [1-10] [alta|equilibrada|ligera] [compatible] [prueba], o .s para imagen/video sin sonido.'}); continue; }
-          if(conversionBusy) { await sock.sendMessage(jid,{text:'Hay otra conversion en curso. Intenta de nuevo cuando termine.'}); continue; }
+          if(conversionBusy){await sock.sendMessage(jid,{text:'Hay otra conversión en curso. Intenta de nuevo cuando termine.'});continue;}
+          if(!guestAllowed(auth)){await sock.sendMessage(jid,{text:'Límite temporal: máximo 5 conversiones cada 5 minutos y 10 segundos entre intentos.'});continue;}
           conversionBusy=true;
+          if(audioSource)selections.delete(auth.actor);
           try {
-            await sock.sendMessage(jid,{text:'Procesando '+(cmd==='.sas'?'sticker estatico con audio':sound?'sticker con audio':'sticker sin audio')+(video?' (hasta '+seconds+' s)':'')+'. Los videos complejos pueden tardar mas.'}).catch(()=>console.error('[SA] Aviso inicial no enviado'));
-            if(video) await sendSoundSticker(sock,jid,video,logger,{seconds,quality,sound,staticFrame:cmd==='.sas',kind,diagnostic,compatible});
-            else await sendStaticSticker(sock,jid,image,logger,{quality,kind});
-          } catch(e) {
-            await sock.sendMessage(jid,{text:e.message}).catch(()=>console.error('[SA] No se pudo avisar del error'));
-          } finally { conversionBusy=false; }
+            await sock.sendMessage(jid,{text:'🌸 Procesando sticker'+(sound?' con audio':' sin audio')+'…'}).catch(()=>{});
+            if(visual.type==='image'&&!sound)await sendStaticSticker(sock,jid,visual.media,logger,{...opts,kind:visual.kind});
+            else await sendSoundSticker(sock,jid,visual.media,logger,{...opts,sound,staticFrame,kind:visual.kind,isImage:visual.type==='image',audioSource});
+            const counter=audioSource?'audio':!sound?'silent':staticFrame?'stillSound':'animatedSound';
+            await store.record(counter).catch(()=>console.error('[STATS] No se pudo guardar el contador'));
+          }catch(e){await sock.sendMessage(jid,{text:e.message}).catch(()=>{});}
+          finally{conversionBusy=false;}
           continue;
         }
         if(cmd==='.status') {
+          if(auth.role!=='owner'){await sock.sendMessage(jid,{text:'🌸 Eternal está en línea. Conversión: '+(conversionBusy?'ocupada':'libre')});continue;}
           const ram=Math.round(process.memoryUsage().rss/1024/1024);
           const up=Math.floor((Date.now()-startedAt)/1000);
           const mib=async path=>{try{const n=Number((await readFile(path,'utf8')).trim());return Number.isFinite(n)?Math.round(n/1048576)+' MiB':'N/D';}catch{return 'N/D';}};
           const containerRam=await mib('/sys/fs/cgroup/memory.current');
           const peakRam=await mib('/sys/fs/cgroup/memory.peak');
-          await sock.sendMessage(jid,{text:'🌸 Eternal • sound-5 🌸\nRAM del proceso Node: '+ram+ ' MiB\nRAM del contenedor: '+containerRam+'\nPico RAM contenedor: '+peakRam+'\nTiempo activo: '+Math.floor(up/60)+' min '+up%60+' s\nConversion: '+(conversionBusy?'en curso':'libre')+'\nDuracion maxima: 10 s'});
+          await sock.sendMessage(jid,{text:'🌸 Eternal • sound-6 🌸\nRAM del proceso Node: '+ram+ ' MiB\nRAM del contenedor: '+containerRam+'\nPico RAM contenedor: '+peakRam+'\nTiempo activo: '+Math.floor(up/60)+' min '+up%60+' s\nConversion: '+(conversionBusy?'en curso':'libre')+'\nDuracion maxima: 10 s'});
           continue;
         }
         if(cmd==='.inspect') {
           const ctx=m?.extendedTextMessage?.contextInfo;
           const quoted=wa.normalizeMessageContent(ctx?.quotedMessage);
           const sticker=quoted?.stickerMessage;
-          const cached=recentStickers.get(ctx?.stanzaId);
+          const cached=recentStickers.get(auth.actor+':'+ctx?.stanzaId);
           const direct=cached && Date.now()-cached.time<30*60*1000 ? cached : null;
           const animated=direct?.animated ?? Boolean(sticker?.isAnimated);
           const audio=Boolean(direct?.audio || sticker?.audioMessage);
@@ -212,8 +299,8 @@ async function connect() {
           console.log('[INSPECT] Fuente:',source,'audio:',audio);
           continue;
         }
-        const response=cmd==='.ping'?'Pong!':'🌸 *Eternal Stickers* 🌸\n⋆ ─────────── ⋆\n\n🎞️ *Creación*\n• .sa — video con sonido (hasta 10 s)\n• .s — imagen/video sin sonido\n• .sas — imagen fija con sonido\n• .sa 5 alta — duración y calidad\n\n🔧 *Diagnóstico*\n• .sa prueba — comparar audio\n• .sa compatible prueba — perfil alternativo\n• .inspect — responder a un sticker\n• .status — estado del bot\n• .ping — comprobar conexión\n\n🌸 creador por andro x ka-chito! 🌸';
-        await sock.sendMessage(jid,{text:response});
+        const response=cmd==='.ping'?'Pong!':'🌸 *Eternal Stickers* 🌸\n⋆ ─────────── ⋆\n\n🎞️ *Creación*\n• .sa — video con sonido (hasta 10 s)\n• .s — imagen/video sin sonido\n• .sas — imagen fija con sonido\n• .sa 5 alta — duración y calidad\n• .audio — combinar imagen/sticker/video con audio\n• .recortar [sa] — recorte cuadrado\n\n🔧 *Diagnóstico*\n• .sa prueba — comparar audio\n• .sa original — perfil anterior de audio\n• .inspect — responder a un sticker\n• .status — estado del bot\n• .ping — comprobar conexión\n\n🌸 creador por andro x ka-chito! 🌸';
+        await sock.sendMessage(jid,{text:response+(cmd==='.help'&&auth.role==='owner'?'\n\n🔐 *Administración*\n• .adduser número — autorizar\n• .deluser número — revocar\n• .users — lista de invitados\n• .stats — estadísticas desde sound-6':'')});
         console.log('[TX] Respuesta enviada:',cmd);
       } catch(e) {
         console.error('[ERROR] Procesando mensaje:',e?.name || 'Error',e?.output?.statusCode || e?.code || '');
@@ -221,5 +308,5 @@ async function connect() {
     }
   });
 }
-console.log('[BOOT] Revision sound-5 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
+console.log('[BOOT] Revision sound-6 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
 await connect();
