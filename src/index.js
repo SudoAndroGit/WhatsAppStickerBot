@@ -161,28 +161,61 @@ function guestAllowed(auth) {
   if(jobs.length>=5||(jobs.length&&now-jobs.at(-1)<10000))return false;
   jobs.push(now);guestJobs.set(auth.actor,jobs);return true;
 }
+let consecutiveFailures=0;
+function scheduleReconnect(status) {
+  if(reconnectTimer)return;
+  consecutiveFailures++;
+  const base=status===405||status==='version'?30000:5000;
+  const delay=status===515&&consecutiveFailures===1?2000:Math.min(300000,base*2**Math.min(consecutiveFailures-1,6));
+  console.log('[WA] Reintento en',Math.round(delay/1000),'s; intento:',consecutiveFailures);
+  reconnectTimer=setTimeout(()=>{
+    reconnectTimer=undefined;
+    connect().catch(e=>{
+      console.error('[WA] Error de reconexion:',e?.name||'Error');
+      scheduleReconnect('version');
+    });
+  },delay);
+}
 async function connect() {
-  const sock = makeSocket({auth:state,logger,markOnlineOnConnect:false,syncFullHistory:false});
+  // Resolve the real WhatsApp Web client revision, not the bundled Baileys constant.
+  let current;
+  try {
+    current=await wa.fetchLatestWaWebVersion({signal:AbortSignal.timeout(15000),cache:'no-store'});
+  } catch {
+    console.error('[WA] No se pudo consultar la version web.');
+    scheduleReconnect('version');
+    return;
+  }
+  const version=current?.version;
+  if(!current?.isLatest||!Array.isArray(version)||version.length!==3||!version.every(n=>Number.isSafeInteger(n)&&n>0)) {
+    console.error('[WA] Version web actual no disponible; no se usara una version antigua.');
+    scheduleReconnect('version');
+    return;
+  }
+  console.log('[WA] Version web consultada:',version.join('.'));
+  const sock = makeSocket({version,auth:state,logger,markOnlineOnConnect:false,syncFullHistory:false});
+  let closed=false;
   sock.ev.on('creds.update',saveCreds);
   sock.ev.on('connection.update', ({connection,qr:code,lastDisconnect})=>{
     if(code) {
       console.log('[WA] Escanea el QR con la cuenta secundaria');
       qr.generate(code,{small:true});
     }
+    if(closed)return;
     if(connection==='open') {
+      consecutiveFailures=0;
       console.log('[WA] WhatsApp conectado. Esperando comandos privados.');
       if(binding) console.log('[AUTH] Propietario vinculado previamente.');
       startPairing();
     }
     if(connection==='close'){
+      closed=true;
       const status=lastDisconnect?.error?.output?.statusCode;
       console.log('[WA] Conexion cerrada:',status ?? 'desconocido');
-      if(status!==wa.DisconnectReason?.loggedOut && status!==440 && status!==401) {
-        if (!reconnectTimer) reconnectTimer=setTimeout(()=>{
-          reconnectTimer=undefined;
-          connect().catch(e=>console.error('[WA] Error de reconexion:',e?.name || 'Error'));
-        },5000);
-      } else console.log('[WA] Sesion cerrada; revisar dispositivo vinculado.');
+      if(status===405)console.log('[WA] Version rechazada; se consultara de nuevo antes de reconectar.');
+      if(status===wa.DisconnectReason?.loggedOut||[401,403,411,440].includes(status)) {
+        console.log('[WA] Conexion detenida; revisar estado de la cuenta/dispositivo. No se borrara la sesion.');
+      } else scheduleReconnect(status);
     }
   });
   sock.ev.on('messages.upsert',async ({messages,type})=>{
@@ -296,7 +329,7 @@ async function connect() {
           const mib=async path=>{try{const n=Number((await readFile(path,'utf8')).trim());return Number.isFinite(n)?Math.round(n/1048576)+' MiB':'N/D';}catch{return 'N/D';}};
           const containerRam=await mib('/sys/fs/cgroup/memory.current');
           const peakRam=await mib('/sys/fs/cgroup/memory.peak');
-          await sock.sendMessage(jid,{text:'🌸 Eternal • sound-6 🌸\nRAM del proceso Node: '+ram+ ' MiB\nRAM del contenedor: '+containerRam+'\nPico RAM contenedor: '+peakRam+'\nTiempo activo: '+Math.floor(up/60)+' min '+up%60+' s\nConversion: '+(conversionBusy?'en curso':'libre')+'\nDuracion maxima: 10 s'});
+          await sock.sendMessage(jid,{text:'🌸 Eternal • sound-6.1 🌸\nRAM del proceso Node: '+ram+ ' MiB\nRAM del contenedor: '+containerRam+'\nPico RAM contenedor: '+peakRam+'\nTiempo activo: '+Math.floor(up/60)+' min '+up%60+' s\nConversion: '+(conversionBusy?'en curso':'libre')+'\nDuracion maxima: 10 s'});
           continue;
         }
         if(cmd==='.inspect') {
@@ -322,5 +355,5 @@ async function connect() {
     }
   });
 }
-console.log('[BOOT] Revision sound-6 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
-await connect();
+console.log('[BOOT] Revision sound-6.1 (auth-mx-2); modo privado; variantes PN:',ownerJids.length,'; modo pair:',pairMode?'activo':'inactivo','; vinculacion guardada:',binding?'si':'no');
+await connect().catch(e=>{console.error('[WA] Error inicial:',e?.name||'Error');scheduleReconnect('version');});
